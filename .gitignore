@@ -1,0 +1,21 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Large raw datasets & local artifacts
+data/raw/
+*.csv
+*.joblib
+*.pkl
+*.parquet
+
+# Environment & OS files
+.env
+.vscode/
+.idea/
+Thumbs.db
