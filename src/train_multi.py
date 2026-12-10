@@ -1,15 +1,20 @@
+from datetime import datetime, timezone
 from pathlib import Path
+
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
+    brier_score_loss,
     classification_report,
     confusion_matrix,
     f1_score,
+    precision_recall_curve,
     precision_score,
     recall_score,
     roc_auc_score,
@@ -20,6 +25,8 @@ from sklearn.preprocessing import StandardScaler
 
 from src.url_features import extract_domain_group, extract_url_features_df
 
+FEATURE_SCHEMA_VERSION = "2.1.0"
+
 
 def build_combined_dataset(
     phi_path: str = "data/raw/PhiUSIIL_Phishing_URL_Dataset.csv",
@@ -29,7 +36,6 @@ def build_combined_dataset(
     verified_sample_n: int = 25000,
     random_state: int = 42,
 ) -> pd.DataFrame:
-    # 1. PhiUSIIL (in PhiUSIIL: label=1 -> Legitimate [0], label=0 -> Phishing [1])
     phi_df = pd.read_csv(phi_path, usecols=["URL", "label"])
     phi_records = pd.DataFrame({
         "url": phi_df["URL"].astype(str).str.strip(),
@@ -37,7 +43,6 @@ def build_combined_dataset(
         "data_source": "phiusiil",
     })
 
-    # 2. Top-1M Legitimate domains (is_phishing=0)
     top1m_df = pd.read_csv(top1m_path, header=None, names=["rank", "domain"])
     top1m_sample = top1m_df.sample(n=min(top1m_sample_n, len(top1m_df)), random_state=random_state)
     top1m_records = pd.DataFrame({
@@ -46,7 +51,6 @@ def build_combined_dataset(
         "data_source": "top_1m",
     })
 
-    # 3. Verified Phishing URLs (is_phishing=1)
     verified_df = pd.read_csv(verified_path, usecols=["url"])
     ver_sample = verified_df.sample(n=min(verified_sample_n, len(verified_df)), random_state=random_state)
     ver_records = pd.DataFrame({
@@ -56,12 +60,16 @@ def build_combined_dataset(
     })
 
     combined_urls = pd.concat([phi_records, top1m_records, ver_records], ignore_index=True)
-    combined_urls = combined_urls[combined_urls["url"].str.len() > 0].drop_duplicates(subset=["url"]).reset_index(drop=True)
+    combined_urls = (
+        combined_urls[combined_urls["url"].str.len() > 0]
+        .drop_duplicates(subset=["url"])
+        .reset_index(drop=True)
+    )
 
     features_df = extract_url_features_df(combined_urls["url"])
     domain_groups = combined_urls["url"].map(extract_domain_group)
 
-    dataset = pd.concat(
+    return pd.concat(
         [
             features_df,
             pd.DataFrame({
@@ -72,7 +80,6 @@ def build_combined_dataset(
         ],
         axis=1,
     )
-    return dataset
 
 
 def _make_candidates() -> dict[str, Pipeline]:
@@ -107,11 +114,33 @@ def _make_candidates() -> dict[str, Pipeline]:
     }
 
 
+def _tune_cost_sensitive_thresholds(y_true: np.ndarray, y_probs: np.ndarray) -> dict[str, float]:
+    precisions, recalls, thresholds = precision_recall_curve(y_true, y_probs)
+    # thresholds has length N-1 corresponding to precisions[:-1], recalls[:-1]
+    p = precisions[:-1]
+    r = recalls[:-1]
+    f1s = np.where((p + r) > 0, 2 * p * r / (p + r), 0.0)
+
+    best_f1_idx = int(np.argmax(f1s))
+    medium_threshold = float(np.clip(thresholds[best_f1_idx], 0.25, 0.65))
+
+    # High-risk threshold enforces >= 99.5% precision to minimize false positives
+    high_prec_mask = p >= 0.995
+    if np.any(high_prec_mask):
+        high_threshold = float(np.min(thresholds[high_prec_mask]))
+    else:
+        high_threshold = max(medium_threshold + 0.15, 0.75)
+
+    high_threshold = float(np.clip(max(high_threshold, medium_threshold + 0.05), 0.50, 0.95))
+    return {
+        "medium_risk": round(medium_threshold, 4),
+        "high_risk": round(high_threshold, 4),
+    }
+
+
 def train_models(model_out: str = "models/multi_source_phishing_model.joblib") -> None:
     df = build_combined_dataset()
     print("Clean leakage-free dataset shape:", df.shape)
-    print("Source breakdown:\n", df["data_source"].value_counts())
-    print("Target (1=Phishing, 0=Legitimate) breakdown:\n", df["is_phishing"].value_counts())
 
     ignore_cols = {"is_phishing", "data_source", "domain_group"}
     feature_cols = [c for c in df.columns if c not in ignore_cols]
@@ -125,6 +154,7 @@ def train_models(model_out: str = "models/multi_source_phishing_model.joblib") -
 
     best_name = ""
     best_cv_f1 = -1.0
+    cv_summary: dict[str, dict[str, float]] = {}
 
     print("\n--- 5-Fold StratifiedGroupKFold (Zero Domain Overlap per Fold) ---")
     for name, pipe in candidates.items():
@@ -140,42 +170,75 @@ def train_models(model_out: str = "models/multi_source_phishing_model.joblib") -
         mean_f1 = float(np.mean(fold_f1))
         mean_acc = float(np.mean(fold_acc))
         mean_auc = float(np.mean(fold_auc))
+        cv_summary[name] = {
+            "cv_accuracy": round(mean_acc, 4),
+            "cv_f1": round(mean_f1, 4),
+            "cv_roc_auc": round(mean_auc, 4),
+        }
         print(f"{name:22s} | CV Acc: {mean_acc:.4f} | CV F1: {mean_f1:.4f} | CV ROC-AUC: {mean_auc:.4f}")
 
         if mean_f1 > best_cv_f1:
             best_cv_f1 = mean_f1
             best_name = name
 
-    # Fit winning pipeline on full dataset and report out-of-fold metrics from its final split
-    best_model = _make_candidates()[best_name]
-    oof_preds = np.zeros_like(y)
-    oof_probs = np.zeros(len(y), dtype=float)
+    # Compute Calibrated OOF probabilities for threshold tuning & Brier calibration check
+    oof_raw_probs = np.zeros(len(y), dtype=float)
+    oof_cal_probs = np.zeros(len(y), dtype=float)
     for train_idx, val_idx in sgkf.split(X, y, groups):
-        best_model.fit(X.iloc[train_idx], y[train_idx])
-        oof_preds[val_idx] = best_model.predict(X.iloc[val_idx])
-        oof_probs[val_idx] = best_model.predict_proba(X.iloc[val_idx])[:, 1]
+        base_pipe = _make_candidates()[best_name]
+        base_pipe.fit(X.iloc[train_idx], y[train_idx])
+        oof_raw_probs[val_idx] = base_pipe.predict_proba(X.iloc[val_idx])[:, 1]
 
-    best_model.fit(X, y)
+        cal_pipe = CalibratedClassifierCV(_make_candidates()[best_name], method="sigmoid", cv=3)
+        cal_pipe.fit(X.iloc[train_idx], y[train_idx])
+        oof_cal_probs[val_idx] = cal_pipe.predict_proba(X.iloc[val_idx])[:, 1]
 
-    print(f"\nBest Model Selected (by Domain-Grouped CV F1): {best_name}")
-    print(f"OOF Precision : {precision_score(y, oof_preds):.4f}")
-    print(f"OOF Recall    : {recall_score(y, oof_preds):.4f}")
-    print(f"OOF F1-Score  : {f1_score(y, oof_preds):.4f}")
-    print(f"OOF ROC-AUC   : {roc_auc_score(y, oof_probs):.4f}")
+    raw_brier = brier_score_loss(y, oof_raw_probs)
+    cal_brier = brier_score_loss(y, oof_cal_probs)
+    tuned_thresholds = _tune_cost_sensitive_thresholds(y, oof_cal_probs)
+    oof_preds = (oof_cal_probs >= tuned_thresholds["medium_risk"]).astype(int)
+
+    # Fit final uncalibrated tree pipeline (for exact SHAP TreeExplainer) + calibrated wrapper (for probabilities)
+    final_tree_model = _make_candidates()[best_name]
+    final_tree_model.fit(X, y)
+
+    final_calibrated_model = CalibratedClassifierCV(_make_candidates()[best_name], method="sigmoid", cv=3)
+    final_calibrated_model.fit(X, y)
+
+    print(f"\nBest Model Selected: {best_name}")
+    print(f"Raw Brier Score        : {raw_brier:.5f}")
+    print(f"Calibrated Brier Score : {cal_brier:.5f}")
+    print(f"Tuned Risk Thresholds  : {tuned_thresholds}")
+    print(f"OOF Precision          : {precision_score(y, oof_preds):.4f}")
+    print(f"OOF Recall             : {recall_score(y, oof_preds):.4f}")
+    print(f"OOF F1-Score           : {f1_score(y, oof_preds):.4f}")
+    print(f"OOF ROC-AUC            : {roc_auc_score(y, oof_cal_probs):.4f}")
     print("OOF Confusion Matrix:\n", confusion_matrix(y, oof_preds))
     print("\nOOF Classification Report:\n", classification_report(y, oof_preds, target_names=["Legitimate", "Phishing"]))
+
+    metadata = {
+        "trained_at_utc": datetime.now(timezone.utc).isoformat(),
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "dataset_rows": int(len(df)),
+        "feature_count": int(len(feature_cols)),
+        "cv_benchmark": cv_summary,
+        "calibrated_brier_score": round(float(cal_brier), 5),
+        "tuned_thresholds": tuned_thresholds,
+    }
 
     Path(model_out).parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
         {
-            "model": best_model,
+            "model": final_tree_model,
+            "calibrated_model": final_calibrated_model,
             "model_name": best_name,
             "feature_names": feature_cols,
             "cv_f1": best_cv_f1,
+            "metadata": metadata,
         },
         model_out,
     )
-    print(f"\nSaved clean production model bundle to: {model_out}")
+    print(f"\nSaved calibrated production model bundle to: {model_out}")
 
 
 if __name__ == "__main__":
