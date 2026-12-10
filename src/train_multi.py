@@ -14,11 +14,11 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from src.url_features import extract_url_features_df
+from src.url_features import extract_domain_group, extract_url_features_df
 
 
 def build_combined_dataset(
@@ -27,108 +27,143 @@ def build_combined_dataset(
     verified_path: str = "data/raw/verified_online.csv",
     top1m_sample_n: int = 25000,
     verified_sample_n: int = 25000,
+    random_state: int = 42,
 ) -> pd.DataFrame:
-    # 1. Load Top-1M legitimate domains & Verified Phishing URLs for cross-dataset signals
+    # 1. PhiUSIIL (in PhiUSIIL: label=1 -> Legitimate [0], label=0 -> Phishing [1])
+    phi_df = pd.read_csv(phi_path, usecols=["URL", "label"])
+    phi_records = pd.DataFrame({
+        "url": phi_df["URL"].astype(str).str.strip(),
+        "is_phishing": (phi_df["label"] == 0).astype(int),
+        "data_source": "phiusiil",
+    })
+
+    # 2. Top-1M Legitimate domains (is_phishing=0)
     top1m_df = pd.read_csv(top1m_path, header=None, names=["rank", "domain"])
-    top_1m_domains = set(top1m_df["domain"].dropna().astype(str).str.lower().str.strip())
+    top1m_sample = top1m_df.sample(n=min(top1m_sample_n, len(top1m_df)), random_state=random_state)
+    top1m_records = pd.DataFrame({
+        "url": "http://" + top1m_sample["domain"].astype(str).str.strip(),
+        "is_phishing": 0,
+        "data_source": "top_1m",
+    })
 
-    verified_df = pd.read_csv(verified_path)
-    known_phish_urls = set(verified_df["url"].dropna().astype(str).str.lower().str.strip())
+    # 3. Verified Phishing URLs (is_phishing=1)
+    verified_df = pd.read_csv(verified_path, usecols=["url"])
+    ver_sample = verified_df.sample(n=min(verified_sample_n, len(verified_df)), random_state=random_state)
+    ver_records = pd.DataFrame({
+        "url": ver_sample["url"].astype(str).str.strip(),
+        "is_phishing": 1,
+        "data_source": "verified_online",
+    })
 
-    # 2. Load main PhiUSIIL dataset (in PhiUSIIL: label=1 -> Legitimate, label=0 -> Phishing)
-    phi_df = pd.read_csv(phi_path)
-    phi_df["is_phishing"] = (phi_df["label"] == 0).astype(int)
-    phi_df["data_source"] = "phiusiil"
+    combined_urls = pd.concat([phi_records, top1m_records, ver_records], ignore_index=True)
+    combined_urls = combined_urls[combined_urls["url"].str.len() > 0].drop_duplicates(subset=["url"]).reset_index(drop=True)
 
-    # Drop raw text/id columns that shouldn't enter raw numeric matrix directly
-    drop_cols = {"FILENAME", "Domain", "TLD", "Title", "label"}
-    phi_clean = phi_df.drop(columns=[c for c in drop_cols if c in phi_df.columns]).copy()
+    features_df = extract_url_features_df(combined_urls["url"])
+    domain_groups = combined_urls["url"].map(extract_domain_group)
 
-    # Extract rich URL/domain features across PhiUSIIL rows
-    phi_ext = extract_url_features_df(
-        phi_clean["URL"], top_1m_domains=top_1m_domains, known_phish_urls=known_phish_urls
+    dataset = pd.concat(
+        [
+            features_df,
+            pd.DataFrame({
+                "domain_group": domain_groups,
+                "data_source": combined_urls["data_source"],
+                "is_phishing": combined_urls["is_phishing"],
+            }),
+        ],
+        axis=1,
     )
-    phi_full = pd.concat([phi_clean.drop(columns=["URL"]), phi_ext], axis=1)
-
-    # 3. Build supplemental rows from top-1m.csv (Legitimate -> is_phishing=0)
-    top1m_sample = top1m_df.sample(n=min(top1m_sample_n, len(top1m_df)), random_state=42)
-    top1m_urls = "http://" + top1m_sample["domain"].astype(str).str.strip()
-    top1m_ext = extract_url_features_df(
-        top1m_urls, top_1m_domains=top_1m_domains, known_phish_urls=known_phish_urls
-    )
-    top1m_ext["is_phishing"] = 0
-    top1m_ext["data_source"] = "top_1m"
-
-    # 4. Build supplemental rows from verified_online.csv (Phishing -> is_phishing=1)
-    ver_sample = verified_df.sample(n=min(verified_sample_n, len(verified_df)), random_state=42)
-    ver_urls = ver_sample["url"].astype(str).str.strip()
-    ver_ext = extract_url_features_df(
-        ver_urls, top_1m_domains=top_1m_domains, known_phish_urls=known_phish_urls
-    )
-    ver_ext["is_phishing"] = 1
-    ver_ext["data_source"] = "verified_online"
-
-    # 5. Combine all sources (missing HTML/DOM columns in URL-only rows become NaN and get imputed)
-    combined = pd.concat([phi_full, top1m_ext, ver_ext], ignore_index=True)
-    combined = combined.drop_duplicates().reset_index(drop=True)
-    return combined, top_1m_domains, known_phish_urls
+    return dataset
 
 
-def train_models(model_out: str = "models/multi_source_phishing_model.joblib") -> None:
-    df, top_1m_domains, known_phish_urls = build_combined_dataset()
-    print("Combined dataset shape:", df.shape)
-    print("Source breakdown:\n", df["data_source"].value_counts())
-    print("Target (1=Phishing, 0=Legitimate) breakdown:\n", df["is_phishing"].value_counts())
-
-    feature_cols = [c for c in df.columns if c not in {"is_phishing", "data_source"}]
-    X = df[feature_cols]
-    y = df["is_phishing"]
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
-
-    models = {
+def _make_candidates() -> dict[str, Pipeline]:
+    return {
         "LogisticRegression": Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
             ("scaler", StandardScaler()),
-            ("clf", LogisticRegression(max_iter=1000, random_state=42)),
+            ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
         ]),
         "RandomForest": Pipeline([
             ("imputer", SimpleImputer(strategy="median")),
-            ("clf", RandomForestClassifier(n_estimators=150, max_depth=14, n_jobs=-1, random_state=42)),
+            ("clf", RandomForestClassifier(
+                n_estimators=250,
+                max_depth=18,
+                min_samples_leaf=3,
+                class_weight="balanced_subsample",
+                n_jobs=-1,
+                random_state=42,
+            )),
         ]),
-        "HistGradientBoosting": HistGradientBoostingClassifier(
-            learning_rate=0.06, max_iter=200, max_leaf_nodes=31, random_state=42
-        ),
+        "HistGradientBoosting": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("clf", HistGradientBoostingClassifier(
+                learning_rate=0.06,
+                max_iter=300,
+                max_leaf_nodes=31,
+                min_samples_leaf=25,
+                l2_regularization=1.0,
+                random_state=42,
+            )),
+        ]),
     }
 
+
+def train_models(model_out: str = "models/multi_source_phishing_model.joblib") -> None:
+    df = build_combined_dataset()
+    print("Clean leakage-free dataset shape:", df.shape)
+    print("Source breakdown:\n", df["data_source"].value_counts())
+    print("Target (1=Phishing, 0=Legitimate) breakdown:\n", df["is_phishing"].value_counts())
+
+    ignore_cols = {"is_phishing", "data_source", "domain_group"}
+    feature_cols = [c for c in df.columns if c not in ignore_cols]
+
+    X = df[feature_cols]
+    y = df["is_phishing"].to_numpy()
+    groups = df["domain_group"].to_numpy()
+
+    sgkf = StratifiedGroupKFold(n_splits=5)
+    candidates = _make_candidates()
+
     best_name = ""
-    best_model = None
-    best_f1 = -1.0
+    best_cv_f1 = -1.0
 
-    for name, pipe in models.items():
-        pipe.fit(X_train, y_train)
-        preds = pipe.predict(X_test)
-        score = f1_score(y_test, preds)
-        acc = accuracy_score(y_test, preds)
-        print(f"{name:22s} | Test Accuracy: {acc:.4f} | Test F1: {score:.4f}")
-        if score > best_f1:
-            best_f1 = score
+    print("\n--- 5-Fold StratifiedGroupKFold (Zero Domain Overlap per Fold) ---")
+    for name, pipe in candidates.items():
+        fold_f1, fold_acc, fold_auc = [], [], []
+        for train_idx, val_idx in sgkf.split(X, y, groups):
+            pipe.fit(X.iloc[train_idx], y[train_idx])
+            preds = pipe.predict(X.iloc[val_idx])
+            probs = pipe.predict_proba(X.iloc[val_idx])[:, 1]
+            fold_f1.append(f1_score(y[val_idx], preds))
+            fold_acc.append(accuracy_score(y[val_idx], preds))
+            fold_auc.append(roc_auc_score(y[val_idx], probs))
+
+        mean_f1 = float(np.mean(fold_f1))
+        mean_acc = float(np.mean(fold_acc))
+        mean_auc = float(np.mean(fold_auc))
+        print(f"{name:22s} | CV Acc: {mean_acc:.4f} | CV F1: {mean_f1:.4f} | CV ROC-AUC: {mean_auc:.4f}")
+
+        if mean_f1 > best_cv_f1:
+            best_cv_f1 = mean_f1
             best_name = name
-            best_model = pipe
 
-    assert best_model is not None
-    y_pred = best_model.predict(X_test)
-    y_proba = best_model.predict_proba(X_test)[:, 1]
+    # Fit winning pipeline on full dataset and report out-of-fold metrics from its final split
+    best_model = _make_candidates()[best_name]
+    oof_preds = np.zeros_like(y)
+    oof_probs = np.zeros(len(y), dtype=float)
+    for train_idx, val_idx in sgkf.split(X, y, groups):
+        best_model.fit(X.iloc[train_idx], y[train_idx])
+        oof_preds[val_idx] = best_model.predict(X.iloc[val_idx])
+        oof_probs[val_idx] = best_model.predict_proba(X.iloc[val_idx])[:, 1]
 
-    print(f"\nBest Model Selected: {best_name}")
-    print(f"Precision : {precision_score(y_test, y_pred):.4f}")
-    print(f"Recall    : {recall_score(y_test, y_pred):.4f}")
-    print(f"F1-Score  : {f1_score(y_test, y_pred):.4f}")
-    print(f"ROC-AUC   : {roc_auc_score(y_test, y_proba):.4f}")
-    print("Confusion Matrix:\n", confusion_matrix(y_test, y_pred))
-    print("\nClassification Report:\n", classification_report(y_test, y_pred, target_names=["Legitimate", "Phishing"]))
+    best_model.fit(X, y)
+
+    print(f"\nBest Model Selected (by Domain-Grouped CV F1): {best_name}")
+    print(f"OOF Precision : {precision_score(y, oof_preds):.4f}")
+    print(f"OOF Recall    : {recall_score(y, oof_preds):.4f}")
+    print(f"OOF F1-Score  : {f1_score(y, oof_preds):.4f}")
+    print(f"OOF ROC-AUC   : {roc_auc_score(y, oof_probs):.4f}")
+    print("OOF Confusion Matrix:\n", confusion_matrix(y, oof_preds))
+    print("\nOOF Classification Report:\n", classification_report(y, oof_preds, target_names=["Legitimate", "Phishing"]))
 
     Path(model_out).parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
@@ -136,12 +171,11 @@ def train_models(model_out: str = "models/multi_source_phishing_model.joblib") -
             "model": best_model,
             "model_name": best_name,
             "feature_names": feature_cols,
-            "top_1m_domains": top_1m_domains,
-            "known_phish_urls": known_phish_urls,
+            "cv_f1": best_cv_f1,
         },
         model_out,
     )
-    print(f"\nSaved model bundle to: {model_out}")
+    print(f"\nSaved clean production model bundle to: {model_out}")
 
 
 if __name__ == "__main__":

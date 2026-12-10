@@ -1,50 +1,161 @@
-import sys
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
+import joblib
 import numpy as np
 import pandas as pd
 
-from src.predict_url import predict_single_url
-from src.url_features import extract_url_features_df
+from src.config import DEFAULT_MODEL_PATH, HIGH_RISK_THRESHOLD, MEDIUM_RISK_THRESHOLD, setup_logging
+from src.url_features import extract_url_feature_dict
+
+logger = setup_logging()
+
+_MODEL_BUNDLE_CACHE: dict[str, Any] | None = None
+_SHAP_EXPLAINER_CACHE: Any | None = None
 
 
-def explain_url_prediction(url: str, top_k: int = 5) -> dict:
-    base = predict_single_url(url)
-    url_series = pd.Series([url], dtype="string")
-    feat_df = extract_url_features_df(url_series)
+def normalize_and_validate_url(url: str) -> str:
+    cleaned = str(url or "").strip()
+    if len(cleaned) < 3:
+        raise ValueError("URL must be at least 3 characters long.")
+    normalized = cleaned if "://" in cleaned else f"http://{cleaned}"
+    parsed = urlparse(normalized)
+    host = (parsed.hostname or "").strip(".")
+    if not host or "." not in host and not host.replace(".", "").isdigit():
+        raise ValueError(f"Invalid URL host: '{url}'")
+    return normalized
 
-    reasons: list[dict] = []
-    for col in feat_df.columns:
-        val = feat_df[col].iloc[0]
-        if isinstance(val, (int, float, np.number)) and not pd.isna(val):
-            reasons.append({"feature": col, "value": float(val)})
 
-    notable = [r for r in reasons if r["value"] != 0.0][:top_k]
-    if not notable:
-        notable = reasons[:top_k]
+def classify_risk(probability: float) -> str:
+    if probability >= HIGH_RISK_THRESHOLD:
+        return "High Risk"
+    if probability >= MEDIUM_RISK_THRESHOLD:
+        return "Medium Risk"
+    return "Low Risk"
 
-    summary_parts = [f"{item['feature']}={item['value']}" for item in notable]
-    explanation_text = (
-        f"Predicted as {base['prediction']} ({base['phishing_probability']*100:.2f}% phishing probability) "
-        f"based on URL indicators: {', '.join(summary_parts)}."
-    )
+
+def load_model_bundle(model_path: Path | str = DEFAULT_MODEL_PATH) -> dict[str, Any]:
+    global _MODEL_BUNDLE_CACHE
+    path = Path(model_path)
+    if _MODEL_BUNDLE_CACHE is not None and _MODEL_BUNDLE_CACHE.get("_path") == str(path):
+        return _MODEL_BUNDLE_CACHE
+
+    if not path.exists():
+        logger.error("Model artifact not found at %s", path)
+        raise FileNotFoundError(
+            f"Trained model not found at '{path}'. Run 'python -m src.train_multi' first."
+        )
+
+    bundle = joblib.load(path)
+    bundle["_path"] = str(path)
+    _MODEL_BUNDLE_CACHE = bundle
+    logger.info("Loaded model bundle '%s' from %s", bundle.get("model_name", "unknown"), path)
+    return bundle
+
+
+def _get_tree_explainer(model: Any) -> Any | None:
+    global _SHAP_EXPLAINER_CACHE
+    if _SHAP_EXPLAINER_CACHE is not None:
+        return _SHAP_EXPLAINER_CACHE
+
+    try:
+        import shap
+    except ImportError:
+        logger.warning("SHAP package not installed; falling back to feature-value indicators.")
+        return None
+
+    estimator = model.named_steps["clf"] if hasattr(model, "named_steps") and "clf" in model.named_steps else model
+    try:
+        _SHAP_EXPLAINER_CACHE = shap.TreeExplainer(estimator)
+        logger.info("Initialized shap.TreeExplainer for %s", type(estimator).__name__)
+        return _SHAP_EXPLAINER_CACHE
+    except Exception as exc:
+        logger.warning("Could not initialize shap.TreeExplainer (%s); using feature fallback.", exc)
+        return None
+
+
+def explain_url_prediction(url: str, model_path: Path | str = DEFAULT_MODEL_PATH) -> dict[str, Any]:
+    normalized_url = normalize_and_validate_url(url)
+    bundle = load_model_bundle(model_path)
+    model = bundle["model"]
+    feature_names: list[str] = bundle["feature_names"]
+    model_name: str = bundle.get("model_name", type(model).__name__)
+
+    feat_dict = extract_url_feature_dict(normalized_url)
+    X_df = pd.DataFrame([{col: feat_dict.get(col, 0) for col in feature_names}])
+
+    prob = float(model.predict_proba(X_df)[0, 1])
+    pred_label = "Phishing" if prob >= MEDIUM_RISK_THRESHOLD else "Legitimate"
+    risk_level = classify_risk(prob)
+
+    X_for_shap = X_df
+    if hasattr(model, "named_steps") and "imputer" in model.named_steps:
+        X_for_shap = pd.DataFrame(model.named_steps["imputer"].transform(X_df), columns=feature_names)
+
+    explainer = _get_tree_explainer(model)
+    top_indicators: list[dict[str, Any]] = []
+
+    if explainer is not None:
+        shap_values = explainer.shap_values(X_for_shap)
+        if isinstance(shap_values, list):
+            # Binary classification class 1 (Phishing)
+            sv = np.asarray(shap_values[1])[0]
+        else:
+            arr = np.asarray(shap_values)
+            if arr.ndim == 3:
+                sv = arr[0, :, 1]
+            else:
+                sv = arr[0]
+
+        ranked_indices = np.argsort(np.abs(sv))[::-1][:5]
+        for idx in ranked_indices:
+            fname = feature_names[int(idx)]
+            impact = float(sv[int(idx)])
+            direction = "increases phishing risk" if impact > 0 else "reduces phishing risk"
+            top_indicators.append({
+                "feature": fname,
+                "value": feat_dict.get(fname),
+                "shap_value": round(impact, 4),
+                "direction": direction,
+            })
+
+        summary_parts = [
+            f"{item['feature']}={item['value']} ({item['shap_value']:+.4f})"
+            for item in top_indicators[:3]
+        ]
+        explanation = (
+            f"Classified as {pred_label} ({risk_level}, p={prob:.4f}) using {model_name} "
+            f"with SHAP contributions: " + ", ".join(summary_parts) + "."
+        )
+    else:
+        non_zero = [
+            (k, v) for k, v in feat_dict.items()
+            if isinstance(v, (int, float)) and v != 0
+        ][:5]
+        top_indicators = [
+            {"feature": k, "value": v, "shap_value": None, "direction": "observed feature"}
+            for k, v in non_zero
+        ]
+        explanation = (
+            f"Classified as {pred_label} ({risk_level}, p={prob:.4f}) using {model_name}. "
+            f"Key observed features: " + ", ".join(f"{k}={v}" for k, v in non_zero[:3]) + "."
+        )
 
     return {
-        **base,
-        "top_indicators": notable,
-        "explanation": explanation_text,
+        "url": url,
+        "normalized_url": normalized_url,
+        "prediction": pred_label,
+        "phishing_probability": round(prob, 4),
+        "risk_level": risk_level,
+        "model_used": model_name,
+        "explanation": explanation,
+        "top_indicators": top_indicators,
     }
 
 
 if __name__ == "__main__":
-    test_urls = [
-        "https://www.cloudflare.com",
-        "https://allegrolokalnie.52gao3828f.cc/",
-    ]
-    for u in test_urls:
-        out = explain_url_prediction(u)
-        print(out["explanation"])
+    sample = explain_url_prediction("https://secure-login-verify-account-update.example.com/auth")
+    print(sample["explanation"])
+    for ind in sample["top_indicators"]:
+        print(" ", ind)

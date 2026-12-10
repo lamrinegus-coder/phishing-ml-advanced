@@ -1,14 +1,21 @@
 import ipaddress
 import math
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
 import pandas as pd
+
+SUSPICIOUS_WORDS_RE = re.compile(
+    r"(login|verify|update|account|secure|bank|wallet|signin|confirm|password|webscr|ebayisapi|cmd)",
+    re.IGNORECASE,
+)
 
 
 def _shannon_entropy(text: str) -> float:
     if not text:
         return 0.0
-    probs = [text.count(ch) / len(text) for ch in set(text)]
+    length = len(text)
+    probs = [text.count(ch) / length for ch in set(text)]
     return round(-sum(p * math.log2(p) for p in probs if p > 0), 4)
 
 
@@ -21,56 +28,71 @@ def _is_ip_host(host: str) -> int:
         return 0
 
 
-def extract_url_feature_dict(
-    url: str,
-    top_1m_domains: set[str] | None = None,
-    known_phish_urls: set[str] | None = None,
-) -> dict[str, float | int]:
-    top_1m_domains = top_1m_domains or set()
-    known_phish_urls = known_phish_urls or set()
+def extract_domain_group(url: str) -> str:
+    """Extract normalized host to group URLs by domain and prevent train/test leakage."""
+    raw_url = str(url or "").strip()
+    normalized_url = raw_url if "://" in raw_url else f"http://{raw_url}"
+    parsed = urlparse(normalized_url)
+    host = (parsed.hostname or "").lower().removeprefix("www.").strip(".")
+    if not host:
+        return "unknown_domain"
+    if _is_ip_host(host):
+        return host
+    parts = host.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return host
 
+
+def extract_url_feature_dict(url: str) -> dict[str, float | int]:
     raw_url = str(url or "").strip()
     normalized_url = raw_url if "://" in raw_url else f"http://{raw_url}"
     parsed = urlparse(normalized_url)
 
-    host = (parsed.hostname or "").lower().removeprefix("www.")
-    path_and_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+    host = (parsed.hostname or "").lower().removeprefix("www.").strip(".")
+    path = parsed.path or ""
+    query = parsed.query or ""
+    path_and_query = f"{path}?{query}" if query else path
     tld = host.rsplit(".", 1)[-1] if "." in host else ""
 
+    url_len = max(len(raw_url), 1)
+    host_len = len(host)
+    dot_count = host.count(".")
+    subdomain_count = max(dot_count - 1, 0) if dot_count > 0 and not _is_ip_host(host) else 0
+    digit_count = sum(ch.isdigit() for ch in raw_url)
+    non_alnum_count = sum(not ch.isalnum() for ch in raw_url)
+    query_params_count = len(parse_qs(query, keep_blank_values=True))
+
     return {
-        "ext_url_length": len(raw_url),
-        "ext_domain_length": len(host),
-        "ext_path_length": len(parsed.path),
-        "ext_tld_length": len(tld),
-        "ext_dot_count": host.count("."),
-        "ext_hyphen_count": raw_url.count("-"),
-        "ext_underscore_count": raw_url.count("_"),
-        "ext_slash_count": raw_url.count("/"),
-        "ext_question_count": raw_url.count("?"),
-        "ext_equal_count": raw_url.count("="),
-        "ext_ampersand_count": raw_url.count("&"),
-        "ext_at_count": raw_url.count("@"),
-        "ext_digit_count": sum(ch.isdigit() for ch in raw_url),
-        "ext_is_https": 1 if parsed.scheme.lower() == "https" else 0,
-        "ext_is_ip": _is_ip_host(host),
-        "ext_has_port": 1 if parsed.port is not None else 0,
-        "ext_has_suspicious_words": int(
-            bool(re.search(r"(login|verify|update|account|secure|bank|wallet|signin|confirm)", raw_url.lower()))
-        ),
-        "ext_host_entropy": _shannon_entropy(host),
-        "ext_path_entropy": _shannon_entropy(path_and_query),
-        "ext_in_top_1m": 1 if host in top_1m_domains else 0,
-        "ext_known_phish_exact": 1 if raw_url.lower() in known_phish_urls else 0,
+        "url_length": len(raw_url),
+        "domain_length": host_len,
+        "path_length": len(path),
+        "query_length": len(query),
+        "tld_length": len(tld),
+        "subdomain_count": subdomain_count,
+        "dot_count": dot_count,
+        "hyphen_count": raw_url.count("-"),
+        "underscore_count": raw_url.count("_"),
+        "slash_count": raw_url.count("/"),
+        "question_count": raw_url.count("?"),
+        "equal_count": raw_url.count("="),
+        "ampersand_count": raw_url.count("&"),
+        "at_count": raw_url.count("@"),
+        "percent_count": raw_url.count("%"),
+        "digit_count": digit_count,
+        "digit_ratio": round(digit_count / url_len, 4),
+        "non_alnum_ratio": round(non_alnum_count / url_len, 4),
+        "query_params_count": query_params_count,
+        "is_https": 1 if parsed.scheme.lower() == "https" else 0,
+        "is_ip": _is_ip_host(host),
+        "has_port": 1 if parsed.port is not None else 0,
+        "has_punycode": 1 if "xn--" in host else 0,
+        "has_suspicious_words": int(bool(SUSPICIOUS_WORDS_RE.search(raw_url))),
+        "host_entropy": _shannon_entropy(host),
+        "path_entropy": _shannon_entropy(path_and_query),
     }
 
 
-def extract_url_features_df(
-    urls: pd.Series,
-    top_1m_domains: set[str] | None = None,
-    known_phish_urls: set[str] | None = None,
-) -> pd.DataFrame:
-    records = [
-        extract_url_feature_dict(u, top_1m_domains=top_1m_domains, known_phish_urls=known_phish_urls)
-        for u in urls
-    ]
+def extract_url_features_df(urls: pd.Series) -> pd.DataFrame:
+    records = [extract_url_feature_dict(u) for u in urls]
     return pd.DataFrame(records, index=urls.index)
